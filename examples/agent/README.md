@@ -15,41 +15,80 @@ The example agent for [Welt](https://github.com/iwamot/welt): the smallest compl
 
 The agent runs on your machine as-is — the AgentCore SDK serves the same HTTP surface locally, on port 8080, that AgentCore Runtime serves in the cloud, and [Welt's local mode](https://github.com/iwamot/welt#quick-start) invokes it there.
 
-Fetch the agent and run it with [uv](https://docs.astral.sh/uv/):
+The agent keeps a run that stops for approval in an S3 bucket until its buttons are answered, so that the answer can resume it in whichever process receives it. [Create the session bucket](#create-the-session-bucket) first, then fetch the agent and run it with [uv](https://docs.astral.sh/uv/), naming the bucket in `SESSION_BUCKET`:
 
 ```sh
 curl -O https://raw.githubusercontent.com/iwamot/welt-io-langgraph/main/examples/agent/main.py
-uv run --with bedrock-agentcore --with langchain --with langchain-aws \
-  --with langgraph --with welt-io-langgraph --with "botocore[crt]" main.py
+SESSION_BUCKET='<session-bucket>' uv run --with bedrock-agentcore \
+  --with langchain --with langchain-aws --with langgraph \
+  --with welt-io-langgraph --with "botocore[crt]" main.py
 ```
 
-The process needs AWS credentials the standard SDK way — environment variables, `AWS_PROFILE`, an SSO session, `aws login` (which is why `botocore[crt]` is included) — because the model runs on Amazon Bedrock.
+The process needs AWS credentials the standard SDK way — environment variables, `AWS_PROFILE`, an SSO session, `aws login` (which is why `botocore[crt]` is included) — because the model runs on Amazon Bedrock, and the bucket is in S3.
 
 `MODEL_ID` takes any Converse model with access enabled in the Amazon Bedrock console; unset, the agent uses `global.anthropic.claude-sonnet-4-6`. The model is built in one place near the top of `main.py`: `ChatBedrockConverse`, which speaks Converse to bedrock-runtime. A commented-out block next to it swaps in `ChatOpenAIMantle` from `langchain-aws[openai]`, which speaks the Responses API to bedrock-mantle, Bedrock's OpenAI-compatible endpoint, instead.
 
 `BEDROCK_REGION` sends the model calls to a region of their own — useful locally, when the model access you want is not where your credentials point. Unset, langchain-aws resolves one: `AWS_REGION`, then `AWS_DEFAULT_REGION`, then the profile's own `region`. Nothing names a fallback, so the client fails to build when none of them do.
 
-One difference from the cloud: AgentCore Runtime gives every session its own microVM, while the local server is a single process for all sessions — the interrupted threads the agent stashes all share that one process, so they outlive the session that raised them and accumulate while unanswered until the process exits.
+## Create the Session Bucket
 
-## Deploy
+Create a bucket for the runs that wait for approval, and let S3 remove the ones nobody answers after a week:
+
+```sh
+aws s3 mb 's3://<session-bucket>' --region '<region>'
+aws s3api put-bucket-lifecycle-configuration --bucket '<session-bucket>' \
+  --lifecycle-configuration '{"Rules":[{"ID":"expire-interrupted","Filter":{"Prefix":"interrupted/"},"Status":"Enabled","Expiration":{"Days":7}}]}'
+```
+
+The agent reads and writes objects under `interrupted/` only. It may also look for a run that is no longer there, after a second press or a week's silence, and S3 reports that as missing rather than forbidden only to a role that may list the bucket. Save this policy as `session-policy.json`; the deploy steps below attach it to the agent's role:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
+      "Resource": "arn:aws:s3:::<session-bucket>/interrupted/*"
+    },
+    {
+      "Effect": "Allow",
+      "Action": "s3:ListBucket",
+      "Resource": "arn:aws:s3:::<session-bucket>"
+    }
+  ]
+}
+```
+
+## Deploy to AgentCore Runtime
 
 Deploy with the [AgentCore CLI](https://github.com/aws/agentcore-cli):
 
 ```sh
 agentcore create --name WeltExample
 cd WeltExample
-agentcore add runtime --name WeltExample --language python
+agentcore add runtime --name WeltExample --language python \
+  --environment-variables '{"SESSION_BUCKET":"<session-bucket>"}'
 
 curl -o app/WeltExample/main.py https://raw.githubusercontent.com/iwamot/welt-io-langgraph/main/examples/agent/main.py
 
 # welt-io-langgraph's floor; left out, uv takes the local Python's, which may be newer than AgentCore runs
 uv init --bare --python 3.12 app/WeltExample
-uv add --project app/WeltExample bedrock-agentcore aws-opentelemetry-distro langchain langchain-aws welt-io-langgraph
+uv add --project app/WeltExample bedrock-agentcore aws-opentelemetry-distro "langchain>=1" langchain-aws welt-io-langgraph
 
 agentcore deploy
 ```
 
-The agent defaults to `global.anthropic.claude-sonnet-4-6`, so enable access for it in the Amazon Bedrock console, in the region you deployed to, or point the `MODEL_ID` environment variable at another Converse model — and `BEDROCK_REGION` at another region, to leave the model access where it already is. Both go in an `--environment-variables` JSON object on `agentcore add runtime`. `agentcore status` reports the agent runtime ARN: Welt's `AGENT_ARN` points at it.
+Then let the runtime's role use the bucket. `agentcore status --json` reports the agent runtime ARN; use the ID after `runtime/` in it as `<runtime-id>`, and its region as `<runtime-region>`:
+
+```sh
+role=$(aws bedrock-agentcore-control get-agent-runtime --region '<runtime-region>' \
+  --agent-runtime-id '<runtime-id>' --query roleArn --output text)
+aws iam put-role-policy --role-name "${role##*/}" \
+  --policy-name welt-session-bucket --policy-document file://session-policy.json
+```
+
+The agent defaults to `global.anthropic.claude-sonnet-4-6`, so enable access for it in the Amazon Bedrock console, in the region you deployed to, or point the `MODEL_ID` environment variable at another Converse model — and `BEDROCK_REGION` at another region, to leave the model access where it already is. Both go in the `--environment-variables` JSON object on `agentcore add runtime`, next to `SESSION_BUCKET`. `agentcore status` reports the agent runtime ARN: Welt's `AGENT_ARN` points at it.
 
 ### Verify the Deployment
 
@@ -76,12 +115,17 @@ This sends the same `messages` envelope Welt uses, exercising the deployed agent
 
 ### Remove the Deployment
 
-Take the runtime out of the project and deploy the empty project, which deletes the CloudFormation stack, `AgentCore-WeltExample-default`:
+Take the bucket policy off the runtime's role, then take the runtime out of the project and deploy the empty project, which deletes the CloudFormation stack, `AgentCore-WeltExample-default`:
 
 ```sh
+aws iam delete-role-policy --role-name "${role##*/}" --policy-name welt-session-bucket
 agentcore remove runtime --name WeltExample
 agentcore deploy --yes
 ```
+
+## AWS Lambda Web Functions
+
+The agent does not run on [Lambda Web Functions](https://docs.aws.amazon.com/lambda/latest/dg/web-functions.html) yet. Python on Web Functions is `python3.15` on arm64, and two packages that `langchain-core` needs through `langsmith`, `zstandard` and `orjson`, publish no wheel that runs there: none for Python 3.15 on arm64 from `zstandard`, and one from `orjson` that needs a newer glibc than Lambda's. Without them, a build picks a pre-1.0 `langchain` that has no `create_agent`. Once both publish such wheels, the agent deploys the way the [Strands example](https://github.com/iwamot/welt-io-strands/tree/main/examples/agent#deploy-to-aws-lambda-web-functions) does.
 
 ## Tools
 

@@ -6,19 +6,22 @@ emits each one as SSE, which Welt (https://github.com/iwamot/welt)
 renders into Slack. `start_reply` reads which
 envelope Welt sent (a conversation turn, or the answers that resume an
 interrupted run) and streams the graph on it; keeping an interrupted
-run's thread until its answers arrive is this file's `_interrupted` map.
+run's thread in S3 until its answers arrive is this file's, below.
 
 This example is a standalone deployable; Welt drives it only through the
 JSON wire contract, which welt-io-langgraph adapts in both directions.
 """
 
+import asyncio
 import json
 import os
-from base64 import b64encode
+from base64 import b64decode, b64encode
+from collections import defaultdict
 from collections.abc import AsyncIterator, Mapping
 from datetime import UTC, datetime
 from uuid import uuid4
 
+import boto3
 from bedrock_agentcore.runtime import BedrockAgentCoreApp
 from langchain.agents import create_agent
 from langchain.agents.middleware import HumanInTheLoopMiddleware, InterruptOnConfig
@@ -251,6 +254,8 @@ model = ChatBedrockConverse(model_id=_model_id, region_name=_region)
 #     base_url=f"https://bedrock-mantle.{_mantle_region}.api.aws/openai/v1",
 # )
 
+_checkpointer = InMemorySaver()
+
 agent = create_agent(
     model=model,
     tools=[
@@ -276,28 +281,125 @@ agent = create_agent(
         )
     ],
     # Interrupts pause and resume through checkpoints, so a checkpointer
-    # is required even though the conversation history lives in Slack.
-    checkpointer=InMemorySaver(),
+    # is required even though the conversation history lives in Slack. It
+    # holds a thread only while a run is on it; a stopped run's thread is
+    # kept in S3, below.
+    checkpointer=_checkpointer,
 )
 
 
-# The threads whose runs stopped for human input, under the ids of the
-# interrupts they raised — Welt sends those ids back when the buttons are
-# answered. An entry lives as long as this process: AgentCore Runtime
-# gives each session its own microVM, so a resume that arrives after it
-# was recycled finds nothing and raises, which Welt renders as its
-# resume-failure notice.
-_interrupted: dict[str, RunnableConfig] = {}
+# The threads whose runs stopped for human input are kept in this bucket,
+# one object per interrupt they raised, under `interrupted/<interrupt
+# id>.json` — Welt sends those ids back when the buttons are answered. The
+# answers may arrive at another process than the one that stopped:
+# AgentCore Runtime recycles a session's microVM, and Lambda keeps no
+# request on the environment of the one before it. A lifecycle rule on the
+# prefix clears the runs nobody answered. The calls are boto3's, which
+# block, so they run on a thread: one process serves several requests on
+# its event loop.
+_bucket = os.environ["SESSION_BUCKET"]
+_s3 = boto3.client("s3")
 
 
-def _resumed(answers: Mapping[str, object]) -> RunnableConfig:
+def _held_key(interrupt_id: str) -> str:
+    return f"interrupted/{interrupt_id}.json"
+
+
+async def _hold(thread_id: str, interrupt_ids: list[str]) -> None:
     """
-    Take the thread the answered interrupts belong to out of the map.
+    Keep a stopped run's thread until its interrupts are answered.
+
+    The thread's checkpoints, with the writes still pending on them, are
+    serialized by the checkpointer's own serializer, which also carries the
+    results of the tasks that completed before the stop, such as the
+    report draft. Every id of the stop gets the same object, since the
+    answers name any of them.
+
+    Args:
+        thread_id (str): The thread the run stopped on.
+        interrupt_ids (list[str]): The ids of the interrupts it raised.
+    """
+    checkpoints = [
+        {
+            "config": held.config,
+            "parent_config": held.parent_config,
+            "checkpoint": held.checkpoint,
+            "metadata": held.metadata,
+            "pending_writes": held.pending_writes or [],
+        }
+        async for held in _checkpointer.alist(
+            RunnableConfig(configurable={"thread_id": thread_id})
+        )
+    ]
+    kind, data = _checkpointer.serde.dumps_typed(checkpoints)
+    body = json.dumps(
+        {
+            "interrupt_ids": interrupt_ids,
+            "thread_id": thread_id,
+            "kind": kind,
+            "data": b64encode(data).decode(),
+        }
+    )
+
+    def put() -> None:
+        for interrupt_id in interrupt_ids:
+            _s3.put_object(Bucket=_bucket, Key=_held_key(interrupt_id), Body=body)
+
+    await asyncio.to_thread(put)
+
+
+def _held(interrupt_id: str) -> dict | None:
+    try:
+        held = _s3.get_object(Bucket=_bucket, Key=_held_key(interrupt_id))
+    except _s3.exceptions.NoSuchKey:
+        return None
+    return json.loads(held["Body"].read())
+
+
+def _release(interrupt_ids: list[str]) -> None:
+    for interrupt_id in interrupt_ids:
+        _s3.delete_object(Bucket=_bucket, Key=_held_key(interrupt_id))
+
+
+async def _restore(held: dict) -> None:
+    """
+    Put a held thread's checkpoints back into the checkpointer.
+
+    The checkpoints are listed newest first, and each is stored after its
+    parent, so they go back oldest first, each with its pending writes.
+
+    Args:
+        held (dict): The object `_hold` wrote.
+    """
+    checkpoints = _checkpointer.serde.loads_typed(
+        (held["kind"], b64decode(held["data"]))
+    )
+    for checkpoint in reversed(checkpoints):
+        configurable = checkpoint["config"]["configurable"]
+        target = checkpoint["parent_config"] or RunnableConfig(
+            configurable={k: v for k, v in configurable.items() if k != "checkpoint_id"}
+        )
+        stored = await _checkpointer.aput(
+            target,
+            checkpoint["checkpoint"],
+            checkpoint["metadata"],
+            checkpoint["checkpoint"]["channel_versions"],
+        )
+        by_task: dict[str, list[tuple[str, object]]] = defaultdict(list)
+        for task_id, channel, value in checkpoint["pending_writes"]:
+            by_task[task_id].append((channel, value))
+        for task_id, writes in by_task.items():
+            await _checkpointer.aput_writes(stored, writes, task_id)
+
+
+async def _resumed(answers: Mapping[str, object]) -> RunnableConfig:
+    """
+    Take the held thread the answered interrupts belong to.
 
     A stop's questions are answered together, so every id in one payload
-    names the same thread, and the whole stop leaves the map with it. An
-    answered id the map no longer holds means this process lost the
-    thread, so there is nothing left to resume.
+    names the same thread, and the whole stop is dropped here. An answered
+    id no longer held means the run was answered already or cleared, and
+    there is nothing to resume.
 
     Args:
         answers (Mapping[str, object]): Welt's `interrupt_responses`,
@@ -310,14 +412,13 @@ def _resumed(answers: Mapping[str, object]) -> RunnableConfig:
         RuntimeError: If no answered id is held.
     """
     for answered in answers:
-        if answered in _interrupted:
-            held = _interrupted[answered]
-            break
-    else:
-        raise RuntimeError("No interrupted run to resume in this session.")
-    for interrupt_id in [i for i, config in _interrupted.items() if config is held]:
-        del _interrupted[interrupt_id]
-    return held
+        held = await asyncio.to_thread(_held, answered)
+        if held is None:
+            continue
+        await _restore(held)
+        await asyncio.to_thread(_release, held["interrupt_ids"])
+        return RunnableConfig(configurable={"thread_id": held["thread_id"]})
+    raise RuntimeError("No interrupted run to resume in this session.")
 
 
 @app.entrypoint
@@ -333,20 +434,29 @@ async def invoke(payload: dict) -> AsyncIterator[dict]:
     """
     # Key presence tells the envelopes apart, as `start_reply` reads it.
     if "interrupt_responses" in payload:
-        config = _resumed(payload["interrupt_responses"])
+        config = await _resumed(payload["interrupt_responses"])
     else:
         # A fresh thread per turn: Welt sends the whole Slack thread every
         # time, so letting the checkpointer stack turns into its own
         # history would double the conversation.
         config = RunnableConfig(configurable={"thread_id": uuid4().hex})
 
+    thread_id = config["configurable"]["thread_id"]
     stream = start_reply(agent, payload, config)
-    async for event in renderable_events(stream, files_from=_FILES_FROM):
-        raised = event.get("interrupt")
-        if raised is not None:
+    interrupt_ids: list[str] = []
+    try:
+        async for event in renderable_events(stream, files_from=_FILES_FROM):
+            raised = event.get("interrupt")
+            if raised is not None:
+                interrupt_ids.append(raised["id"])
+            yield event
+        if interrupt_ids:
             # The run stopped here; this thread is what resumes it.
-            _interrupted[raised["id"]] = config
-        yield event
+            await _hold(thread_id, interrupt_ids)
+    finally:
+        # The thread is held in S3 if anything resumes it, so this
+        # process keeps none of it past the request.
+        await _checkpointer.adelete_thread(thread_id)
 
 
 if __name__ == "__main__":
