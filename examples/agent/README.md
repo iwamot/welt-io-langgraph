@@ -125,7 +125,9 @@ agentcore deploy --yes
 
 ## AWS Lambda Web Functions
 
-The agent does not run on [Lambda Web Functions](https://docs.aws.amazon.com/lambda/latest/dg/web-functions.html) yet. Python on Web Functions is `python3.15` on arm64, and two packages that `langchain-core` needs through `langsmith`, `zstandard` and `orjson`, publish no wheel that runs there: none for Python 3.15 on arm64 from `zstandard`, and one from `orjson` that needs a newer glibc than Lambda's. Without them, a build picks a pre-1.0 `langchain` that has no `create_agent`. Once both publish such wheels, the agent deploys the way the [Strands example](https://github.com/iwamot/welt-io-strands/tree/main/examples/agent#deploy-to-aws-lambda-web-functions) does.
+The agent does not run on [Lambda Web Functions](https://docs.aws.amazon.com/lambda/latest/dg/web-functions.html) yet. Python on Web Functions is `python3.15` on arm64, on Amazon Linux 2023 with glibc 2.34, and `orjson` publishes its Python 3.15 wheels for `manylinux_2_39` alone, which needs glibc 2.39. `langgraph` imports `orjson` as it loads, through `langgraph_sdk`, so `create_agent` cannot be imported without it. Left to resolve on its own, a build for that platform picks a pre-1.0 `langchain` that has no `create_agent`.
+
+The agent deploys the way the [Strands example](https://github.com/iwamot/welt-io-strands/tree/main/examples/agent#deploy-to-aws-lambda-web-functions) does once one of these holds: `orjson` publishes a Python 3.15 arm64 wheel for glibc 2.34, Web Functions run Python on glibc 2.39 or later, or `langgraph` loads without `orjson`. `zstandard`, which `langsmith` also asks for and which has no Python 3.15 arm64 wheel either, is not in the way: `langsmith` runs without it, so a build can leave it out with `uv pip install --excludes`.
 
 ## Tools
 
