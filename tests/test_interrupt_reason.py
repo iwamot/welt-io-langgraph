@@ -140,6 +140,8 @@ def test_an_option_label_of_the_wrong_type_is_refused(option: object) -> None:
         {"label": "Yes"},
         {"value": "y", "style": "warning"},
         {"value": "y", "style": None},
+        {"value": "y", "style": ["primary"]},
+        {"value": "y", "style": {"primary": True}},
         {"value": "y", "labl": "Yes"},
     ],
 )
@@ -183,7 +185,15 @@ def test_a_decision_of_the_wrong_type_is_refused(spec: object) -> None:
 
 
 @pytest.mark.parametrize(
-    "spec", [{"label": ""}, {"style": "default"}, {"style": None}, {"value": True}]
+    "spec",
+    [
+        {"label": ""},
+        {"style": "default"},
+        {"style": None},
+        {"style": ["primary"]},
+        {"style": {"primary": True}},
+        {"value": True},
+    ],
 )
 def test_a_decision_welt_would_not_render_is_refused(spec: object) -> None:
     with pytest.raises(ValueError):

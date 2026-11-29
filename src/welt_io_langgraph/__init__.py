@@ -355,7 +355,10 @@ class InputSpec(TypedDict):
 _OPTION_KEYS = frozenset({"value", "label", "style"})
 _DECISION_KEYS = frozenset({"label", "style"})
 _INPUT_KEYS = frozenset({"label", "multiline"})
-_STYLES = frozenset({"primary", "danger"})
+# A tuple rather than a set: membership compares with ==, so a list or a
+# dict passed as a style is refused like any other value instead of failing
+# to hash.
+_STYLES = ("danger", "primary")
 
 
 def interrupt_reason(
