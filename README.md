@@ -47,6 +47,8 @@ To see it in Slack, run the file (`uv run main.py`). It serves on port 8080, whe
 
 See [`examples/agent`](examples/agent) for the full version — the smallest complete agent built on this package (text streaming, tool use, file output, file input, and human-approval tools). The sections below cover the entrypoint and the adapters it wires in.
 
+[`examples/ag-ui`](examples/ag-ui) is an agent that speaks AG-UI, which Welt talks to without this package.
+
 ## Supported Versions
 
 ### Welt
