@@ -13,7 +13,7 @@ The example agent for [Welt](https://github.com/iwamot/welt): the smallest compl
 
 ## Run Locally
 
-The agent runs on your machine as-is — the AgentCore SDK serves the same HTTP surface locally, on port 8080, that AgentCore Runtime serves in the cloud, and [Welt's local mode](https://github.com/iwamot/welt#quick-start) invokes it there.
+The agent runs on your machine as-is — the AgentCore SDK serves the same HTTP surface locally, on port 8080, that AgentCore Runtime serves in the cloud, and [Welt's local mode](https://github.com/iwamot/welt/tree/v0.12.0#quick-start) invokes it there.
 
 The agent keeps a run that stops for approval in an S3 bucket until its buttons are answered, so that the answer can resume it in whichever process receives it. [Create the session bucket](#create-the-session-bucket) first, then fetch the agent and run it with [uv](https://docs.astral.sh/uv/), naming the bucket in `SESSION_BUCKET`:
 
@@ -133,7 +133,7 @@ The agent deploys the way the [Strands example](https://github.com/iwamot/welt-i
 
 - `current_time` — the minimal tool: plain text streaming, nothing else. Ask "what time is it?" to see tool use in the thread.
 - `create_sample_file` — writes a small CSV and returns it as a content block, which the model reads and Welt uploads to the thread. Its name carries a random tail (`sample-3f2a1b9c.csv`) because a document's name has to be unique across the run. Ask it for a sample file.
-- `sample_dangerous_action` — a pretend dangerous action (no side effects, no extra AWS permissions) gated by `HumanInTheLoopMiddleware`: the tool itself carries no interrupt code, and the run pauses before its body starts. Welt renders **Approve** / **Reject** buttons plus a free-text field labelled **Answer instead of running sample_dangerous_action** in the Slack thread, and whichever answer comes first resumes the run — a press decides whether the tool runs, while typed text answers on the tool's behalf without running it. Ask "deploy to prod", then press a button or type something like "not now". See [Welt's Interrupts doc](https://github.com/iwamot/welt/blob/main/docs/interrupts.md) for the round trip.
+- `sample_dangerous_action` — a pretend dangerous action (no side effects, no extra AWS permissions) gated by `HumanInTheLoopMiddleware`: the tool itself carries no interrupt code, and the run pauses before its body starts. Welt renders **Approve** / **Reject** buttons plus a free-text field labelled **Answer instead of running sample_dangerous_action** in the Slack thread, and whichever answer comes first resumes the run — a press decides whether the tool runs, while typed text answers on the tool's behalf without running it. Ask "deploy to prod", then press a button or type something like "not now". See [Welt's Interrupts doc](https://github.com/iwamot/welt/blob/v0.12.0/docs/interrupts.md) for the round trip.
 - `sample_draft_report` — drafts a small report, pauses to show the draft for approval, and on approval returns it as a markdown file (`report-8f3a2c1d.md`, tailed for the same reason). The draft-then-ask order is the LangGraph interrupt pitfall: an interrupted tool re-executes from its start on resume, so the drafting runs inside a [LangGraph task](https://docs.langchain.com/oss/python/langgraph/functional-api#task) — its saved result is reused, keeping the published file identical to the approved draft (the draft is timestamped, so a silent redraft would show). Ask "draft a report about apples", then answer the buttons.
 
 The two that produce files are named in the entrypoint's `files_from` — that is what puts their files in the thread, and a tool left out of it would hand its files to the model alone.
@@ -146,4 +146,4 @@ The agent can also read files uploaded to Slack — disabled by default. To try 
 FILE_INPUT_MODALITIES=image,document
 ```
 
-These two are what the default model (Anthropic Claude) accepts; `video` needs a model that takes video input — see [Welt's Files doc](https://github.com/iwamot/welt/blob/main/docs/files.md).
+These two are what the default model (Anthropic Claude) accepts; `video` needs a model that takes video input — see [Welt's Files doc](https://github.com/iwamot/welt/blob/v0.12.0/docs/files.md).

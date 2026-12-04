@@ -1,6 +1,6 @@
 # AG-UI Agent
 
-A LangGraph agent that speaks [AG-UI](https://docs.ag-ui.com), served by [ag-ui-langgraph](https://pypi.org/project/ag-ui-langgraph/). Welt talks to it without an adapter, so this example does not use welt-io-langgraph. See Welt's [Agents That Speak AG-UI](https://github.com/iwamot/welt/blob/main/docs/ag-ui.md).
+A LangGraph agent that speaks [AG-UI](https://docs.ag-ui.com), served by [ag-ui-langgraph](https://pypi.org/project/ag-ui-langgraph/). Welt talks to it without an adapter, so this example does not use welt-io-langgraph. See Welt's [Agents That Speak AG-UI](https://github.com/iwamot/welt/blob/v0.12.0/docs/ag-ui.md).
 
 It can tell the time, put a file in the thread, and ask for approval before an action runs.
 
@@ -14,7 +14,7 @@ uv run --with ag-ui-langgraph --with fastapi --with langchain --with langchain-a
   --with langgraph-checkpoint-aws --with uvicorn --with "botocore[crt]" main.py
 ```
 
-The server listens on port 8080. Connect Welt using its [local Quick Start](https://github.com/iwamot/welt#quick-start), with `AGENT_PROTOCOL=ag-ui` in Welt's environment. AWS credentials are resolved through the standard SDK chain; `botocore[crt]` supports credentials from `aws login`.
+The server listens on port 8080. Connect Welt using its [local Quick Start](https://github.com/iwamot/welt/tree/v0.12.0#quick-start), with `AGENT_PROTOCOL=ag-ui` in Welt's environment. AWS credentials are resolved through the standard SDK chain; `botocore[crt]` supports credentials from `aws login`.
 
 `MODEL_ID` defaults to `global.anthropic.claude-sonnet-4-6`. `BEDROCK_REGION` selects the model's region; unset, it follows the AWS SDK's normal region resolution. Enable access to the selected model in Amazon Bedrock.
 
